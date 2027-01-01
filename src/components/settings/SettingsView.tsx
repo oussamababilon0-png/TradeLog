@@ -1,38 +1,60 @@
 import { useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Cloud,
   Database,
   Download,
   Globe,
+  History,
   Layers,
   Plus,
+  RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type {
   AccountSettings,
+  AuthUserSummary,
   BackupPayload,
+  BackupValidationResult,
   MarketDefinition,
+  SafetySnapshot,
   StrategyDefinition,
+  SyncStatus,
   TradeRepositoryState,
 } from '../../types/trade';
+import type { SupabaseConfigStatus } from '../../services/supabaseClient';
 import {
   downloadJsonFile,
   exportFullBackup,
-  parseAndValidateBackup,
+  parseAndValidateBackupFile,
 } from '../../services/backup';
 import { createId } from '../../utils/format';
 
 interface SettingsViewProps {
   state: TradeRepositoryState;
   hasSampleData: boolean;
+  snapshots: SafetySnapshot[];
+  supabaseConfig: SupabaseConfigStatus;
+  user: AuthUserSummary | null;
+  syncStatus: SyncStatus;
+  syncError: string | null;
+  lastSyncedAt: string | null;
+  pendingOutboxCount: number;
+  conflictCount: number;
   onUpdateSettings: (patch: Partial<AccountSettings>) => void;
   onAddStrategy: (strategy: StrategyDefinition) => void;
   onDeleteStrategy: (id: string) => void;
   onAddMarket: (market: MarketDefinition) => void;
-  onRestoreBackup: (payload: BackupPayload) => Promise<void>;
-  onLoadSampleData: () => void;
+  onRestoreBackup: (payload: BackupPayload, mode: 'replace' | 'merge') => Promise<boolean>;
+  onRestoreSnapshot: (snapshot: SafetySnapshot) => Promise<boolean>;
+  onLoadSampleData: () => Promise<void> | void;
   onClearAllTrades: () => Promise<void>;
+  onOpenAuthModal: () => void;
+  onOpenConflictsModal: () => void;
+  onSyncNow: () => void;
   onNotify: (message: string, type?: 'success' | 'info' | 'error') => void;
 }
 
@@ -41,13 +63,25 @@ const STRATEGY_COLORS = ['#3b82f6', '#10b981', '#06b6d4', '#f59e0b', '#ec4899', 
 export function SettingsView({
   state,
   hasSampleData,
+  snapshots,
+  supabaseConfig,
+  user,
+  syncStatus,
+  syncError,
+  lastSyncedAt,
+  pendingOutboxCount,
+  conflictCount,
   onUpdateSettings,
   onAddStrategy,
   onDeleteStrategy,
   onAddMarket,
   onRestoreBackup,
+  onRestoreSnapshot,
   onLoadSampleData,
   onClearAllTrades,
+  onOpenAuthModal,
+  onOpenConflictsModal,
+  onSyncNow,
   onNotify,
 }: SettingsViewProps) {
   const { settings, strategies, markets } = state;
@@ -56,6 +90,16 @@ export function SettingsView({
   const [newMarketSymbol, setNewMarketSymbol] = useState('');
   const [newMarketLabel, setNewMarketLabel] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+
+  // Validated import preview state (NEVER overwrites without explicit confirmation!)
+  const [importReview, setImportReview] = useState<{
+    filename: string;
+    result: BackupValidationResult;
+  } | null>(null);
+  const [importMode, setImportMode] = useState<'replace' | 'merge'>('replace');
+  const [importing, setImporting] = useState(false);
+  const [confirmSnapshotId, setConfirmSnapshotId] = useState<string | null>(null);
+
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const handleAddStrategy = () => {
@@ -92,18 +136,44 @@ export function SettingsView({
   };
 
   const handleExport = async () => {
-    const payload = await exportFullBackup(state, true);
-    const stamp = new Date().toISOString().slice(0, 10);
-    downloadJsonFile(payload, `tradelog-backup-${stamp}.json`);
-    onNotify('تم تصدير النسخة الاحتياطية (مع الصور والملاحظات)');
+    try {
+      const payload = await exportFullBackup(state, true);
+      const stamp = new Date().toISOString().slice(0, 10);
+      downloadJsonFile(payload, `tradelog-backup-${stamp}.json`);
+      onNotify(
+        `تم تصدير النسخة الاحتياطية بنجاح (${payload.trades.length} صفقة، ${
+          payload.attachments?.length ?? 0
+        } صورة)`
+      );
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? `فشل تصدير النسخة الاحتياطية: ${err.message}` : 'فشل تصدير النسخة الاحتياطية.',
+        'error'
+      );
+    }
   };
 
-  const handleImport = async (file: File) => {
+  const handleSelectImportFile = async (file: File) => {
     try {
-      const payload = await parseAndValidateBackup(file);
-      await onRestoreBackup(payload);
+      const result = await parseAndValidateBackupFile(file);
+      setImportReview({ filename: file.name, result });
+      setImportMode('replace');
+      if (!result.valid) {
+        onNotify('ملف النسخة الاحتياطية غير صالح — لم يتم تعديل بياناتك', 'error');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'تعذر قراءة الملف', 'error');
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!importReview?.result.valid || !importReview.result.payload) return;
+    setImporting(true);
+    try {
+      const ok = await onRestoreBackup(importReview.result.payload, importMode);
+      if (ok) setImportReview(null);
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -191,6 +261,100 @@ export function SettingsView({
               <option value="no">أيام التداول فقط (الإثنين – الجمعة)</option>
             </select>
           </div>
+        </div>
+      </section>
+
+      {/* Cloud Sync & Supabase Account Card */}
+      <section className="card">
+        <div className="card-header">
+          <div className="card-title-group">
+            <h2 className="card-title">
+              <Cloud size={17} className="text-info" />
+              المزامنة السحابية بين الأجهزة (Supabase)
+            </h2>
+            <p className="card-subtitle">
+              {user
+                ? `متصل بالحساب: ${user.email}`
+                : supabaseConfig.configured
+                  ? 'سجّل الدخول لمزامنة الصفقات والملاحظات والصور بين هاتفك وحاسوبك'
+                  : 'يعمل التطبيق محلياً بأمان عبر IndexedDB إلى حين ربط متغيرات بيئة Supabase'}
+            </p>
+          </div>
+          <span
+            className={`badge ${
+              conflictCount > 0 || syncStatus === 'error'
+                ? 'badge-loss'
+                : syncStatus === 'synced'
+                  ? 'badge-win'
+                  : syncStatus === 'offline'
+                    ? 'badge-warn'
+                    : syncStatus === 'syncing'
+                      ? 'badge-info'
+                      : ''
+            }`}
+          >
+            {conflictCount > 0
+              ? `${conflictCount} تعارض`
+              : syncStatus === 'synced'
+                ? 'متزامن'
+                : syncStatus === 'syncing'
+                  ? 'جارٍ المزامنة'
+                  : syncStatus === 'offline'
+                    ? 'غير متصل'
+                    : syncStatus === 'error'
+                      ? 'خطأ مزامنة'
+                      : 'محلي فقط'}
+          </span>
+        </div>
+
+        {syncError ? (
+          <div
+            style={{
+              padding: '9px 12px',
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--accent-loss-soft)',
+              color: 'var(--accent-loss-text)',
+              fontSize: '0.8rem',
+            }}
+          >
+            {syncError}
+          </div>
+        ) : null}
+
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button type="button" className="btn btn-primary btn-sm" onClick={onOpenAuthModal}>
+            <ShieldCheck size={14} />
+            {user ? 'إدارة الحساب السحابي' : 'تسجيل الدخول / إنشاء حساب'}
+          </button>
+
+          {user ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={syncStatus === 'syncing'}
+              onClick={onSyncNow}
+            >
+              <RefreshCw size={14} className={syncStatus === 'syncing' ? 'spin' : ''} />
+              مزامنة الآن
+            </button>
+          ) : null}
+
+          {conflictCount > 0 ? (
+            <button type="button" className="btn btn-danger btn-sm" onClick={onOpenConflictsModal}>
+              <AlertTriangle size={14} />
+              مراجعة وحل التعارضات ({conflictCount})
+            </button>
+          ) : null}
+
+          {pendingOutboxCount > 0 ? (
+            <span className="badge badge-warn mono">{pendingOutboxCount} تغيير بانتظار المزامنة</span>
+          ) : null}
+
+          {lastSyncedAt ? (
+            <span className="mono text-muted" style={{ fontSize: '0.73rem' }}>
+              آخر مزامنة: {new Date(lastSyncedAt).toLocaleString('ar-EG')}
+            </span>
+          ) : null}
         </div>
       </section>
 
@@ -338,16 +502,16 @@ export function SettingsView({
         </section>
       </div>
 
-      {/* Backup & Data Controls */}
+      {/* Safe Backup & Restore Controls */}
       <section className="card">
         <div className="card-header">
           <div className="card-title-group">
             <h2 className="card-title">
               <Database size={17} className="text-win" />
-              البيانات والنسخ الاحتياطي (JSON)
+              البيانات والنسخ الاحتياطي الآمن (JSON)
             </h2>
             <p className="card-subtitle">
-              تُحفظ الصفقات محلياً في المتصفح والصور في IndexedDB. يمكنك تصدير نسخة كاملة أو استعادتها في أي وقت.
+              تُحفظ الصفقات والصور محلياً في IndexedDB. يتم التحقق من صحة أي ملف ومعاينته وإنشاء نسخة أمان تلقائية قبل أي استبدال.
             </p>
           </div>
         </div>
@@ -369,16 +533,16 @@ export function SettingsView({
           <input
             ref={fileRef}
             type="file"
-            accept="application/json"
+            accept="application/json,.json"
             hidden
             onChange={async (e) => {
               const f = e.target.files?.[0];
-              if (f) await handleImport(f);
+              if (f) await handleSelectImportFile(f);
               e.target.value = '';
             }}
           />
 
-          <button type="button" className="btn btn-secondary btn-sm" onClick={onLoadSampleData}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => void onLoadSampleData()}>
             <RotateCcw size={14} />
             تحميل البيانات التجريبية
           </button>
@@ -402,7 +566,7 @@ export function SettingsView({
                   setConfirmClear(false);
                 }}
               >
-                تأكيد المسح النهائي
+                تأكيد المسح (مع حفظ نسخة أمان)
               </button>
               <button
                 type="button"
@@ -414,16 +578,192 @@ export function SettingsView({
             </div>
           )}
         </div>
+
+        {/* Import Validation & Preview Panel */}
+        {importReview ? (
+          <div
+            style={{
+              padding: '14px 16px',
+              borderRadius: 'var(--radius-md)',
+              background: importReview.result.valid
+                ? 'rgba(59, 130, 246, 0.08)'
+                : 'rgba(239, 68, 68, 0.09)',
+              border: importReview.result.valid
+                ? '1px solid rgba(59, 130, 246, 0.28)'
+                : '1px solid rgba(239, 68, 68, 0.3)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <strong style={{ fontSize: '0.88rem' }}>
+                {importReview.result.valid
+                  ? `معاينة النسخة قبل الاستيراد: ${importReview.filename}`
+                  : `ملف غير صالح: ${importReview.filename}`}
+              </strong>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setImportReview(null)}
+              >
+                إلغاء
+              </button>
+            </div>
+
+            {!importReview.result.valid ? (
+              <ul style={{ paddingRight: 18, fontSize: '0.8rem', color: 'var(--accent-loss-text)', lineHeight: 1.65 }}>
+                {importReview.result.errors.map((err, i) => (
+                  <li key={i}>{err}</li>
+                ))}
+              </ul>
+            ) : importReview.result.summary ? (
+              <>
+                <div className="form-grid-3" style={{ fontSize: '0.8rem' }}>
+                  <div style={{ padding: '8px 10px', borderRadius: 'var(--radius-sm)', background: 'var(--bg-input)' }}>
+                    الصفقات: <strong className="mono">{importReview.result.summary.tradesCount}</strong>{' '}
+                    <span className="text-muted">
+                      ({importReview.result.summary.liveCount} حقيقي / {importReview.result.summary.backtestCount} باك تست)
+                    </span>
+                  </div>
+                  <div style={{ padding: '8px 10px', borderRadius: 'var(--radius-sm)', background: 'var(--bg-input)' }}>
+                    الاستراتيجيات: <strong className="mono">{importReview.result.summary.strategiesCount}</strong> • الأسواق:{' '}
+                    <strong className="mono">{importReview.result.summary.marketsCount}</strong>
+                  </div>
+                  <div style={{ padding: '8px 10px', borderRadius: 'var(--radius-sm)', background: 'var(--bg-input)' }}>
+                    الملاحظات: <strong className="mono">{importReview.result.summary.dailyNotesCount}</strong> • الصور:{' '}
+                    <strong className="mono">{importReview.result.summary.attachmentsCount}</strong>
+                  </div>
+                </div>
+
+                {importReview.result.warnings.length > 0 ? (
+                  <ul style={{ paddingRight: 18, fontSize: '0.78rem', color: 'var(--accent-warn-text)', lineHeight: 1.55 }}>
+                    {importReview.result.warnings.map((w, i) => (
+                      <li key={i}>{w}</li>
+                    ))}
+                  </ul>
+                ) : null}
+
+                <div className="segmented" style={{ alignSelf: 'flex-start' }}>
+                  <button
+                    type="button"
+                    className={`seg-btn ${importMode === 'replace' ? 'active-blue' : ''}`}
+                    onClick={() => setImportMode('replace')}
+                  >
+                    استبدال الكل (مع نسخة أمان تلقائية)
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${importMode === 'merge' ? 'active-blue' : ''}`}
+                    onClick={() => setImportMode('merge')}
+                  >
+                    دمج مع البيانات الحالية
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={importing}
+                    onClick={() => void handleConfirmImport()}
+                  >
+                    {importing
+                      ? 'جارٍ الاستيراد...'
+                      : importMode === 'replace'
+                        ? 'تأكيد الاستبدال والاستيراد'
+                        : 'تأكيد الدمج والاستيراد'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setImportReview(null)}
+                  >
+                    إلغاء وعدم التعديل
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Automatic Safety Snapshots List */}
+        {snapshots.length > 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }}>
+            <div className="section-label">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <History size={14} />
+                نقاط الاستعادة التلقائية ({snapshots.length})
+              </span>
+            </div>
+            {snapshots.slice(0, 5).map((snap) => (
+              <div
+                key={snap.id}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                  padding: '9px 12px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--bg-input)',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: '0.78rem',
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600 }}>{snap.label}</div>
+                  <div className="mono text-muted" style={{ fontSize: '0.71rem' }}>
+                    {new Date(snap.createdAt).toLocaleString('ar-EG')} • {snap.summary.tradesCount} صفقة •{' '}
+                    {snap.summary.attachmentsCount} صورة
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() =>
+                      downloadJsonFile(snap.payload, `tradelog-snapshot-${snap.createdAt.slice(0, 10)}.json`)
+                    }
+                  >
+                    <Download size={13} />
+                    تنزيل
+                  </button>
+                  {confirmSnapshotId === snap.id ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={async () => {
+                        await onRestoreSnapshot(snap);
+                        setConfirmSnapshotId(null);
+                      }}
+                    >
+                      تأكيد الاستعادة
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setConfirmSnapshotId(snap.id)}
+                    >
+                      استعادة
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
       </section>
 
-      {/* Architecture Readiness Note (Requirement #10) */}
+      {/* Architecture Readiness Note */}
       <section className="card card-compact" style={{ background: 'rgba(16, 22, 31, 0.6)' }}>
         <div style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-          جاهزية التوسع المستقبلي (Core Architecture)
+          الأمان وبنية التخزين والمزامنة
         </div>
         <p style={{ fontSize: '0.79rem', color: 'var(--text-secondary)', lineHeight: 1.65 }}>
-          تم فصل طبقة البيانات (<span className="mono">ITradeRepository</span>) ومحرك التحليلات (<span className="mono">analytics.ts</span>) وكتالوج الأسواق والاستراتيجيات عن واجهة المستخدم.
-          هذا يسمح بإضافة الاستيراد الآلي (CSV/MT5/Tradovate)، والمزامنة السحابية (Supabase/PostgreSQL)، وتعدد الحسابات لاحقاً دون إعادة بناء التطبيق.
+          جميع البيانات تُخزَّن محلياً في <span className="mono">IndexedDB v2</span> مع معاملات ذرية وقفل حفظ تلقائي عند أي خطأ قراءة. وعند تفعيل <span className="mono">Supabase</span> تُحمى الجداول والصور بسياسات <span className="mono">Row Level Security (RLS)</span> مع كشف تعارضات ثلاثي الاتجاه ودعم العمل بدون إنترنت.
         </p>
       </section>
     </div>

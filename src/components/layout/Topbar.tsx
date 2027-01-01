@@ -1,5 +1,6 @@
 import { Plus } from 'lucide-react';
-import type { ActiveView, MarketDefinition, ModeFilter } from '../../types/trade';
+import type { ActiveView, MarketDefinition, ModeFilter, SyncStatus } from '../../types/trade';
+import { SyncStatusBadge } from '../cloud/SyncStatusBadge';
 
 interface TopbarProps {
   activeView: ActiveView;
@@ -11,6 +12,10 @@ interface TopbarProps {
   displayMetric: 'pnl' | 'r';
   onToggleMetric: () => void;
   onNewTrade: () => void;
+  syncStatus: SyncStatus;
+  pendingOutboxCount: number;
+  conflictCount: number;
+  onOpenSyncModal: () => void;
 }
 
 const VIEW_TITLES: Record<ActiveView, { title: string; subtitle: string }> = {
@@ -57,6 +62,10 @@ export function Topbar({
   displayMetric,
   onToggleMetric,
   onNewTrade,
+  syncStatus,
+  pendingOutboxCount,
+  conflictCount,
+  onOpenSyncModal,
 }: TopbarProps) {
   const info = VIEW_TITLES[activeView];
   const showFilters = activeView !== 'settings';
@@ -116,6 +125,13 @@ export function Topbar({
             </button>
           </>
         ) : null}
+
+        <SyncStatusBadge
+          status={syncStatus}
+          pendingCount={pendingOutboxCount}
+          conflictCount={conflictCount}
+          onClick={onOpenSyncModal}
+        />
 
         <button
           id="topbar-new-trade-btn"

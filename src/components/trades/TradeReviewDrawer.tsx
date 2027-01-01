@@ -32,7 +32,6 @@ import {
   MISTAKE_OPTIONS,
   TRADING_SESSIONS,
 } from '../../data/constants';
-import { tradeRepository } from '../../services/storage';
 import { createId, formatFileSize } from '../../utils/format';
 import { GradeBadge, ModeBadge } from '../common/Badges';
 
@@ -43,8 +42,10 @@ interface TradeReviewDrawerProps {
   onClose: () => void;
   onUpdate: (updated: Trade) => void;
   onDelete: (tradeId: string) => void;
+  onLoadAttachments: (tradeId: string) => Promise<TradeAttachment[]>;
   onSaveAttachment: (attachment: TradeAttachment) => Promise<void>;
   onDeleteAttachment: (tradeId: string, attachmentId: string) => Promise<void>;
+  onNotify?: (message: string, type?: 'success' | 'info' | 'error') => void;
 }
 
 export function TradeReviewDrawer({
@@ -54,8 +55,10 @@ export function TradeReviewDrawer({
   onClose,
   onUpdate,
   onDelete,
+  onLoadAttachments,
   onSaveAttachment,
   onDeleteAttachment,
+  onNotify,
 }: TradeReviewDrawerProps) {
   const [draft, setDraft] = useState<Trade>(trade);
   const [attachments, setAttachments] = useState<TradeAttachment[]>([]);
@@ -66,11 +69,28 @@ export function TradeReviewDrawer({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Only reset unsaved draft edits when switching to a DIFFERENT trade (prevents losing notes on image upload!)
   useEffect(() => {
     setDraft(trade);
     setConfirmDelete(false);
-    tradeRepository.getAttachmentsForTrade(trade.id).then(setAttachments);
-  }, [trade]);
+    let cancelled = false;
+    onLoadAttachments(trade.id)
+      .then((list) => {
+        if (!cancelled) setAttachments(list);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          onNotify?.(
+            err instanceof Error ? err.message : 'تعذر تحميل الصور المرفقة لهذه الصفقة.',
+            'error'
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trade.id]);
 
   // Allow Ctrl+V screenshot paste anywhere while drawer is open!
   useEffect(() => {
@@ -91,42 +111,59 @@ export function TradeReviewDrawer({
   });
 
   const processImageFile = async (file: File) => {
-    if (!file.type.startsWith('image/')) return;
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
+    if (!file.type.startsWith('image/')) {
+      onNotify?.('يرجى اختيار ملف صورة صالح (PNG / JPG / WebP / GIF).', 'error');
+      return;
+    }
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error ?? new Error('تعذر قراءة ملف الصورة.'));
+        reader.readAsDataURL(file);
+      });
 
-    const attachment: TradeAttachment = {
-      id: createId('img'),
-      tradeId: draft.id,
-      name: file.name || `chart-${Date.now()}.png`,
-      tag: uploadTag,
-      mimeType: file.type,
-      size: file.size,
-      createdAt: new Date().toISOString(),
-      dataUrl,
-    };
+      const attachment: TradeAttachment = {
+        id: createId('img'),
+        tradeId: draft.id,
+        name: file.name || `chart-${Date.now()}.png`,
+        tag: uploadTag,
+        mimeType: file.type,
+        size: file.size,
+        createdAt: new Date().toISOString(),
+        dataUrl,
+      };
 
-    await onSaveAttachment(attachment);
-    setAttachments((prev) => [...prev, attachment]);
-    setDraft((prev) => ({
-      ...prev,
-      attachmentIds: prev.attachmentIds.includes(attachment.id)
-        ? prev.attachmentIds
-        : [...prev.attachmentIds, attachment.id],
-    }));
+      await onSaveAttachment(attachment);
+      setAttachments((prev) => [...prev, attachment]);
+      setDraft((prev) => ({
+        ...prev,
+        attachmentIds: prev.attachmentIds.includes(attachment.id)
+          ? prev.attachmentIds
+          : [...prev.attachmentIds, attachment.id],
+      }));
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? `فشل حفظ الصورة المرفقة: ${err.message}` : 'فشل حفظ الصورة المرفقة.',
+        'error'
+      );
+    }
   };
 
   const handleRemoveAttachment = async (attId: string) => {
-    await onDeleteAttachment(draft.id, attId);
-    setAttachments((prev) => prev.filter((a) => a.id !== attId));
-    setDraft((prev) => ({
-      ...prev,
-      attachmentIds: prev.attachmentIds.filter((id) => id !== attId),
-    }));
+    try {
+      await onDeleteAttachment(draft.id, attId);
+      setAttachments((prev) => prev.filter((a) => a.id !== attId));
+      setDraft((prev) => ({
+        ...prev,
+        attachmentIds: prev.attachmentIds.filter((id) => id !== attId),
+      }));
+    } catch (err) {
+      onNotify?.(
+        err instanceof Error ? `فشل حذف الصورة: ${err.message}` : 'فشل حذف الصورة.',
+        'error'
+      );
+    }
   };
 
   const toggleIctArray = (

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CheckCircle2, Info } from 'lucide-react';
+import { AlertOctagon, CheckCircle2, Info } from 'lucide-react';
 import type { ActiveView, Trade } from './types/trade';
 import { useTradeStore } from './hooks/useTradeStore';
 import { buildDailyMap, computeOverviewMetrics } from './services/analytics';
@@ -15,6 +15,9 @@ import { ReviewQueueView } from './components/review/ReviewQueueView';
 import { SettingsView } from './components/settings/SettingsView';
 import { TradeFormModal } from './components/trades/TradeFormModal';
 import { TradeReviewDrawer } from './components/trades/TradeReviewDrawer';
+import { AuthModal } from './components/cloud/AuthModal';
+import { ConflictResolutionModal } from './components/cloud/ConflictResolutionModal';
+import { StorageErrorBanner } from './components/cloud/StorageErrorBanner';
 
 export default function App() {
   const store = useTradeStore();
@@ -23,6 +26,8 @@ export default function App() {
   const [newTradeDate, setNewTradeDate] = useState<string | undefined>(undefined);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [selectedTradeId, setSelectedTradeId] = useState<string | null>(null);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showConflictsModal, setShowConflictsModal] = useState(false);
 
   const overview = useMemo(
     () => computeOverviewMetrics(store.filteredTrades, store.settings.startingBalance),
@@ -55,6 +60,14 @@ export default function App() {
     }
   };
 
+  const handleSyncBadgeClick = () => {
+    if (store.conflicts.length > 0) {
+      setShowConflictsModal(true);
+    } else {
+      setShowAuthModal(true);
+    }
+  };
+
   return (
     <div className="app-shell">
       <Sidebar
@@ -83,9 +96,33 @@ export default function App() {
             })
           }
           onNewTrade={() => openNewTrade()}
+          syncStatus={store.syncStatus}
+          pendingOutboxCount={store.pendingOutboxCount}
+          conflictCount={store.conflicts.length}
+          onOpenSyncModal={handleSyncBadgeClick}
         />
 
         <main className="page-content">
+          {store.storageError ? (
+            <StorageErrorBanner error={store.storageError} onRetry={() => void store.retryLoadStorage()} />
+          ) : null}
+
+          {store.saveError && !store.storageError ? (
+            <div
+              role="alert"
+              style={{
+                padding: '10px 14px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--accent-loss-soft)',
+                border: '1px solid rgba(239, 68, 68, 0.3)',
+                color: 'var(--accent-loss-text)',
+                fontSize: '0.82rem',
+              }}
+            >
+              {store.saveError}
+            </div>
+          ) : null}
+
           {activeView === 'dashboard' ? (
             <DashboardView
               trades={store.filteredTrades}
@@ -144,13 +181,25 @@ export default function App() {
             <SettingsView
               state={store.state}
               hasSampleData={store.hasSampleData}
+              snapshots={store.snapshots}
+              supabaseConfig={store.supabaseConfig}
+              user={store.user}
+              syncStatus={store.syncStatus}
+              syncError={store.syncError}
+              lastSyncedAt={store.lastSyncedAt}
+              pendingOutboxCount={store.pendingOutboxCount}
+              conflictCount={store.conflicts.length}
               onUpdateSettings={store.updateSettings}
               onAddStrategy={store.addStrategy}
               onDeleteStrategy={store.deleteStrategy}
               onAddMarket={store.addMarket}
               onRestoreBackup={store.restoreBackup}
+              onRestoreSnapshot={store.restoreSnapshot}
               onLoadSampleData={store.loadSampleData}
               onClearAllTrades={store.clearAllTrades}
+              onOpenAuthModal={() => setShowAuthModal(true)}
+              onOpenConflictsModal={() => setShowConflictsModal(true)}
+              onSyncNow={() => void store.syncNow(false)}
               onNotify={store.showToast}
             />
           ) : null}
@@ -205,14 +254,45 @@ export default function App() {
           onClose={() => setSelectedTradeId(null)}
           onUpdate={(updated) => store.updateTrade(updated)}
           onDelete={(id) => store.deleteTrade(id)}
+          onLoadAttachments={store.getAttachmentsForTrade}
           onSaveAttachment={store.saveAttachment}
           onDeleteAttachment={store.deleteAttachment}
+          onNotify={store.showToast}
+        />
+      ) : null}
+
+      {showAuthModal ? (
+        <AuthModal
+          configStatus={store.supabaseConfig}
+          user={store.user}
+          authLoading={store.authLoading}
+          authError={store.authError}
+          syncStatus={store.syncStatus}
+          syncError={store.syncError}
+          lastSyncedAt={store.lastSyncedAt}
+          pendingOutboxCount={store.pendingOutboxCount}
+          onClearError={() => store.setAuthError(null)}
+          onSignIn={store.signIn}
+          onSignUp={store.signUp}
+          onSignOut={store.signOut}
+          onSyncNow={() => void store.syncNow(false)}
+          onClose={() => setShowAuthModal(false)}
+        />
+      ) : null}
+
+      {showConflictsModal ? (
+        <ConflictResolutionModal
+          conflicts={store.conflicts}
+          onResolve={store.resolveConflict}
+          onClose={() => setShowConflictsModal(false)}
         />
       ) : null}
 
       {store.toast ? (
         <div className="toast" role="status" aria-live="polite">
-          {store.toast.type === 'info' ? (
+          {store.toast.type === 'error' ? (
+            <AlertOctagon size={16} className="text-loss" />
+          ) : store.toast.type === 'info' ? (
             <Info size={16} className="text-info" />
           ) : (
             <CheckCircle2 size={16} className="text-win" />
